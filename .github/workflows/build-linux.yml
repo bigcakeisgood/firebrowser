@@ -1,0 +1,97 @@
+name: Firebrowser Linux Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "firebrowser-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firebrowser-linux-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out Firebrowser
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Firefox needs at least 30 GB of free disk space. The standard
+      # GitHub-hosted Ubuntu image includes large SDKs we do not need.
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/share/dotnet \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /usr/local/share/boost
+          df -h /
+
+          available_gb="$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')"
+          if [ "${available_gb}" -lt 30 ]; then
+            echo "::error::Only ${available_gb} GB free; Firefox requires at least 30 GB."
+            exit 1
+          fi
+
+      - name: Bootstrap Firefox build dependencies
+        run: ./mach --no-interactive bootstrap --application-choice browser
+
+      - name: Configure Firebrowser
+        shell: bash
+        run: |
+          cat > .mozconfig <<'EOF'
+          . "$topsrcdir/browser/config/mozconfig"
+          ac_add_options --enable-optimize
+          ac_add_options --disable-debug
+          EOF
+          cat .mozconfig
+
+      - name: Compile Firebrowser
+        run: ./mach build
+
+      - name: Package Firebrowser
+        run: ./mach package
+
+      - name: Collect Linux package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts
+          find obj-* -maxdepth 3 -type f \
+            \( -name 'firefox*.tar.*' -o -name 'firefox*.zip' \) \
+            -exec cp -v {} artifacts/ \;
+
+          if [ -z "$(find artifacts -maxdepth 1 -type f -print -quit)" ]; then
+            echo "::error::No Firefox package was found under obj-*/dist."
+            find obj-* -maxdepth 3 -type f | head -n 200
+            exit 1
+          fi
+
+          {
+            echo "Firebrowser Linux x86_64"
+            echo "Commit: ${GITHUB_SHA}"
+            echo "Ref: ${GITHUB_REF}"
+            echo "Built at: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } > artifacts/BUILD-INFO.txt
+          ls -lh artifacts/
+
+      - name: Upload downloadable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firebrowser-linux-x86_64
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
